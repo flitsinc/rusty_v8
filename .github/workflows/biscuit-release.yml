@@ -30,8 +30,12 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
           - os: macos-15
             target: aarch64-apple-darwin
+          - os: macos-15
+            target: x86_64-apple-darwin
     env:
       V8_FROM_SOURCE: "1"
       RUSTFLAGS: -D warnings
@@ -48,11 +52,33 @@ jobs:
 
       - name: Check the V8 version
         run: |
-          grep -E 'define V8_(MAJOR|MINOR|BUILD|PATCH)_LEVEL' v8/include/v8-version.h
+          grep -E 'define V8_(MAJOR_VERSION|MINOR_VERSION|BUILD_NUMBER|PATCH_LEVEL) ' v8/include/v8-version.h
           git submodule status --recursive
 
       - name: Install rust
-        run: rustup show
+        run: |
+          rustup show
+          rustup target add ${{ matrix.target }}
+
+      # Arm64 Linux is cross-compiled on the x86_64 runner and its tests run
+      # under QEMU, as upstream rusty_v8 does.
+      - name: Install cross compilation toolchain (aarch64 Linux)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -yq --no-install-suggests --no-install-recommends \
+            binfmt-support g++-10-aarch64-linux-gnu g++-10-multilib \
+            gcc-10-aarch64-linux-gnu libc6-arm64-cross qemu qemu-user \
+            qemu-user-binfmt
+          sudo ln -sf /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 /lib/ld-linux-aarch64.so.1
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=/usr/bin/aarch64-linux-gnu-gcc-10" >> "$GITHUB_ENV"
+          echo "QEMU_LD_PREFIX=/usr/aarch64-linux-gnu" >> "$GITHUB_ENV"
+
+      # Intel macOS is cross-compiled on the arm64 runner and its tests run
+      # under Rosetta 2, as upstream rusty_v8 does.
+      - name: Install Rosetta 2 (Intel macOS)
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: softwareupdate --install-rosetta --agree-to-license
 
       - name: Install python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
