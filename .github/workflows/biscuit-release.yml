@@ -1,0 +1,125 @@
+# Builds this fork's V8 library and publishes it for Biscuit's isolate runner.
+#
+# The Rust crate is unchanged from the upstream tag this branch starts from, so
+# the isolate runner keeps that crate version from crates.io and only downloads
+# the library from this repository's release (RUSTY_V8_MIRROR and
+# RUSTY_V8_MIRROR_TAG). Only the release library is built, because the crate's
+# build script uses it unless V8_FORCE_DEBUG is set.
+name: biscuit-release
+
+on:
+  push:
+    tags: ["v*-biscuit.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: release ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    env:
+      V8_FROM_SOURCE: "1"
+      RUSTFLAGS: -D warnings
+    steps:
+      - name: Configure git
+        run: git config --global core.symlinks true
+
+      - name: Clone repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check the V8 version
+        run: |
+          grep -E 'define V8_(MAJOR|MINOR|BUILD|PATCH)_LEVEL' v8/include/v8-version.h
+          git submodule status --recursive
+
+      - name: Install rust
+        run: rustup show
+
+      - name: Install python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: 3.11.x
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-21 main" | sudo dd of=/etc/apt/sources.list.d/llvm-toolchain-jammy-21.list
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor | sudo dd of=/etc/apt/trusted.gpg.d/llvm-snapshot.gpg
+          sudo apt-get update
+          sudo apt-get -qq remove 'clang-*'
+          sudo apt-get install -y lld-21 clang-21 libclang-21-dev
+          echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
+
+      - name: Install Clang (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@21
+          echo "LIBCLANG_PATH=$(brew --prefix llvm@21)/lib" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build -v --locked --release --target ${{ matrix.target }}
+
+      - name: Test
+        run: cargo test --locked --release --target ${{ matrix.target }}
+
+      - name: Prepare files
+        run: |
+          mkdir -p dist
+          gzip -9c target/${{ matrix.target }}/release/gn_out/obj/librusty_v8.a > dist/librusty_v8_release_${{ matrix.target }}.a.gz
+          cp target/${{ matrix.target }}/release/gn_out/src_binding.rs dist/src_binding_release_${{ matrix.target }}.rs
+          ls -l dist
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: dist/*
+
+      - name: Upload files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+            --notes "V8 library for Biscuit's isolate runner. See BISCUIT.md at this tag." ./*
