@@ -10345,6 +10345,13 @@ fn wasm_streaming_callback() {
   assert!(global.get(scope, name).unwrap().is_null());
 
   ws.finish();
+  // Since V8 15.8.62.84 ("[wasm][streaming] Always defer WasmStreaming::Finish")
+  // completion runs in a foreground task, so pump the message loop first.
+  while v8::Platform::pump_message_loop(
+    &v8::V8::get_current_platform(),
+    scope,
+    false, // don't block if there are no tasks
+  ) {}
   assert!(!scope.has_pending_background_tasks());
 
   let result = global.get(scope, name).unwrap();
